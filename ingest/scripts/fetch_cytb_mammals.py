@@ -12,8 +12,47 @@ import itertools
 import signal
 from Bio import Entrez, SeqIO
 from Bio.Seq import Seq
+from Bio.SeqRecord import SeqRecord
 import time
 from datetime import datetime
+
+
+def extract_cytb_cds(record):
+    """Return the cytb CDS sequence in reading frame 0.
+
+    NCBI records for "partial cds" can start mid-codon; the GenBank CDS feature
+    has a `codon_start` qualifier (1/2/3) saying how many bases to skip at the
+    start to land on a codon boundary. Writing the raw record sequence to FASTA
+    loses this information and frame-shifts downstream translation for the
+    ~20% of records where codon_start != 1.
+
+    Returns (Seq, codon_start_applied) or (record.seq, None) if no cytb CDS
+    feature is annotated.
+    """
+    cytb_keywords = ('cytb', 'cyt b', 'cytochrome b', 'mt-cyb', 'cob')
+
+    def is_cytb(feat):
+        for qk in ('gene', 'product', 'note'):
+            for val in feat.qualifiers.get(qk, []):
+                if any(k in val.lower() for k in cytb_keywords):
+                    return True
+        return False
+
+    for feat in record.features:
+        if feat.type != 'CDS' or not is_cytb(feat):
+            continue
+        try:
+            codon_start = int(feat.qualifiers.get('codon_start', ['1'])[0])
+        except (ValueError, TypeError):
+            codon_start = 1
+        cds_seq = feat.extract(record.seq)
+        offset = codon_start - 1
+        cds_seq = cds_seq[offset:]
+        # Trim trailing partial codon to keep length a multiple of 3.
+        cds_seq = cds_seq[: len(cds_seq) - len(cds_seq) % 3]
+        return cds_seq, codon_start
+
+    return record.seq, None
 
 def parse_args():
     parser = argparse.ArgumentParser(
@@ -272,10 +311,23 @@ def main():
         print("No sequences found", file=sys.stderr)
         sys.exit(1)
 
-    # Write FASTA file
+    # Write FASTA file. Apply codon_start from the CDS feature so partial-CDS
+    # records land in reading frame 0.
+    n_reframed = 0
+    n_no_cds = 0
     with open(args.output_fasta, "w") as fasta_file:
         for record, metadata in sequences:
-            SeqIO.write(record, fasta_file, "fasta")
+            cds_seq, codon_start = extract_cytb_cds(record)
+            if codon_start is None:
+                n_no_cds += 1
+            elif codon_start != 1:
+                n_reframed += 1
+            out_record = SeqRecord(cds_seq, id=record.id,
+                                   description=record.description)
+            SeqIO.write(out_record, fasta_file, "fasta")
+    print(f"Reframed {n_reframed} records with codon_start != 1", file=sys.stderr)
+    print(f"No cytb CDS feature found: {n_no_cds} records (kept raw sequence)",
+          file=sys.stderr)
 
     # Write metadata TSV
     with open(args.output_metadata, "w") as tsv_file:
